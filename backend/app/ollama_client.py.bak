@@ -1,0 +1,154 @@
+"""
+Ollama 客户端 + 全局防爆锁
+锁内全量收集（禁止显存并发），流式推送给 FastAPI。
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+from typing import AsyncIterator, Optional
+
+import httpx
+
+from .config import (
+    OLLAMA_BASE_URL,
+    OLLAMA_OPTIONS,
+    OLLAMA_TEXT_MODEL,
+    OLLAMA_VISION_MODEL,
+)
+
+# ====== 全局防爆锁 ======
+OLLAMA_LOCK = asyncio.Lock()
+
+
+def _encode_image(path: str) -> str:
+    with open(path, "rb") as f:
+        return base64.b64encode(f.read()).decode("ascii")
+
+
+async def ollama_generate(
+    prompt: str,
+    *,
+    system: Optional[str] = None,
+    model: str = OLLAMA_TEXT_MODEL,
+    images: Optional[list[str]] = None,
+    options: Optional[dict] = None,
+    timeout: float = 120.0,
+) -> str:
+    payload = {
+        "model": model,
+        "prompt": prompt,
+        "stream": False,
+        "options": {**OLLAMA_OPTIONS, **(options or {})},
+    }
+    if system:
+        payload["system"] = system
+    if images:
+        payload["images"] = [_encode_image(p) for p in images]
+
+    async with OLLAMA_LOCK:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            r = await client.post(f"{OLLAMA_BASE_URL}/api/generate", json=payload)
+            r.raise_for_status()
+            return (r.json().get("response") or "").strip()
+
+
+def _fetch_sync(url: str, json_body: dict, timeout: float) -> bytes:
+    """
+    同步 httpx 请求，返回完整原始字节。
+    Ollama 的流式端点用 chunked Transfer-Encoding，
+    httpx 的同步客户端会自动完成整个响应体读取（不受 aiter_bytes 异步时序问题影响）。
+    """
+    with httpx.Client(timeout=timeout) as client:
+        r = client.post(url, json=json_body)
+        r.raise_for_status()
+        return r.content
+
+
+def _parse_ndjson(raw: bytes) -> list[str]:
+    """
+    Ollama ndjson → 字符列表（保留顺序，供 SSE 逐字推送）。
+    同时处理短响应（单行 JSON）和长响应（多行 ndjson）。
+    """
+    if not raw:
+        return []
+    try:
+        text = raw.decode("utf-8", errors="replace")
+        # 短响应：单行 JSON
+        if b"\n" not in raw and text.strip():
+            try:
+                obj = json.loads(text)
+                return list(obj.get("response", ""))
+            except json.JSONDecodeError:
+                pass
+    except Exception:
+        pass
+
+    # 长响应：逐行解析 ndjson
+    chars: list[str] = []
+    for line in raw.split(b"\n"):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError:
+            continue
+        ch = obj.get("response", "")
+        if ch:
+            chars.extend(ch)
+        if obj.get("done"):
+            break
+    return chars
+
+
+async def ollama_stream(
+    prompt: str,
+    *,
+    system: Optional[str] = None,
+    model: str = OLLAMA_TEXT_MODEL,
+    options: Optional[dict] = None,
+    timeout: float = 600.0,
+) -> AsyncIterator[str]:
+    """
+    锁内收集完整流 → 锁外逐字 yield。
+    调用方可在 yield 期间安全地推送 SSE，锁不会阻塞其他请求。
+    """
+    payload = {
+        "model": model,
+        "prompt": prompt,
+        "stream": True,
+        "options": {**OLLAMA_OPTIONS, **(options or {})},
+    }
+    if system:
+        payload["system"] = system
+
+    # 锁内：等待 Ollama 完成推理
+    async with OLLAMA_LOCK:
+        chars = await asyncio.get_running_loop().run_in_executor(
+            None, _fetch_sync,
+            f"{OLLAMA_BASE_URL}/api/generate",
+            payload,
+            timeout,
+        )
+
+    # 锁外：逐字 yield（让 FastAPI 边推送边释放连接）
+    for ch in _parse_ndjson(chars):
+        yield ch
+
+
+async def vision_describe(image_path: str) -> str:
+    """多模态视觉解析：走全局防爆锁，Base64 编码传入 images 数组。"""
+    system = (
+        "你是一个共情能力极强的情绪观察者。"
+        "请简短地描述这张图片的内容，并推测图片中蕴含的情绪或氛围，输出纯中文。"
+    )
+    prompt = "描述这张图片的内容和情绪氛围："
+    return await ollama_generate(
+        prompt,
+        system=system,
+        model=OLLAMA_VISION_MODEL,
+        images=[image_path],
+        options={"num_predict": 120, "temperature": 0.6, "num_ctx": 2048},
+    )
